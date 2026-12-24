@@ -52,11 +52,15 @@ priv const URING_SETUP_SINGLE_ISSUER: u32 = 0x1000u32;
 priv const URING_SETUP_DEFER_TASKRUN: u32 = 0x2000u32;
 priv const URING_FEAT_SINGLE_MMAP: u32 = 0x1u32;
 priv const URING_FEAT_EXT_ARG: u32 = 0x100u32;
+// Kernel 6.15+ (io_uring 6.15 uapi): lets io_uring_enter skip the in_iowait
+// marker, which PSI io and cpufreq both read as a real disk-I/O wait.
+priv const URING_FEAT_NO_IOWAIT: u32 = 0x20000u32;
 priv const URING_SQ_CQ_OVERFLOW: u32 = 0x2u32;
 priv const URING_SQ_TASKRUN: u32 = 0x4u32;
 
 priv const URING_ENTER_GETEVENTS: u32 = 0x1u32;
 priv const URING_ENTER_EXT_ARG: u32 = 0x8u32;
+priv const URING_ENTER_NO_IOWAIT: u32 = 0x80u32;
 priv const URING_GETEVENTS_ARG_BYTES: u64 = 24u64;
 priv const URING_SCRATCH_EXT_ARG_OFF: u64 = 512u64;
 priv const URING_SCRATCH_EXT_TS_OFF: u64 = 544u64;
@@ -485,6 +489,9 @@ pub linear struct std.sys.Uring {
     priv pbuf_resv: u64 = 0u64,
     priv defer_taskrun: bool = false,
     priv has_submitted: bool = false,
+    // True when the kernel advertises IORING_FEAT_NO_IOWAIT (6.15+); waits then pass
+    // IORING_ENTER_NO_IOWAIT so an idle ring does not charge PSI io pressure.
+    priv no_iowait: bool = false,
     priv accept_uds: std.Vec<u64> = std.Vec.new<u64>(),
     priv recvs_inflight: u32 = 0u32,
     priv sends: UringSendTable = UringSendTable {},
@@ -632,6 +639,7 @@ priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: 
     let cq_off_cqes: u64 = uring_load_u32(scratch, 100u64).to_u64();
 
     let single_mmap: bool = (features & URING_FEAT_SINGLE_MMAP) != 0u32;
+    let no_iowait: bool = (features & URING_FEAT_NO_IOWAIT) != 0u32;
     let sq_ring_sz: u64 = sq_off_array + sq_entries.to_u64() * 4u64;
     let cq_ring_sz: u64 = cq_off_cqes + cq_entries.to_u64() * 16u64;
     if single_mmap {
@@ -696,6 +704,7 @@ priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: 
         scratch_page: scratch,
         ts_scratch, ts_scratch_sz,
         defer_taskrun,
+        no_iowait,
     };
     u.sq_mask = uring_load_u32(sq_ring, sq_off_mask);
     u.cq_mask = uring_load_u32(cq_ring, cq_off_mask);
@@ -970,9 +979,14 @@ priv fn std.sys.Uring.flush_cq_events(mut u: std.sys.Uring) -> i32 {
         std.rt.atomic_store_at<u32>(u.cq_head_ptr, u.cq_head_local, std.sync.Ordering.Release);
     }
     let rc: i32 = loop {
+        let enter_flags: u32 = if u.no_iowait {
+            URING_ENTER_GETEVENTS | URING_ENTER_NO_IOWAIT
+        } else {
+            URING_ENTER_GETEVENTS
+        };
         let got: i32 = provide { UringSys } {
             try {
-                UringSys.enter(URING_SYS_ENTER, u.fd.to_u32(), 0u32, 0u32, URING_ENTER_GETEVENTS, 0u64, 0u64)?.to_i32()
+                UringSys.enter(URING_SYS_ENTER, u.fd.to_u32(), 0u32, 0u32, enter_flags, 0u64, 0u64)?.to_i32()
             } catch {
                 std.os.Errno { code } => -code,
             }
@@ -1655,7 +1669,11 @@ priv fn uring_select_wait_slice_ns(pool_slice: u64, cancel_slice: u64) -> u64 {
 priv fn std.sys.Uring.enter_once(mut u: std.sys.Uring, to_submit: u32, min_complete: u32, flags: u32, slice_ns: u64) -> (i32, u32) {
     if !std.os.linux() { return (-std.os.EBADF, 0u32) }
     let use_ext: bool = slice_ns > 0u64 && u.scratch_page != 0u64 && u.scratch_page != std.rt.MAP_FAILED;
-    let enter_flags: u32 = if use_ext { flags | URING_ENTER_EXT_ARG } else { flags };
+    // This ring only queues socket ops (POLL/ACCEPT/SEND/RECV/TIMEOUT/CANCEL); it never
+    // performs disk I/O, so a wait is never a real I/O wait. NO_IOWAIT keeps the kernel
+    // from marking the task in_iowait, which PSI io pressure counts as host I/O stall.
+    let base_flags: u32 = if use_ext { flags | URING_ENTER_EXT_ARG } else { flags };
+    let enter_flags: u32 = if u.no_iowait { base_flags | URING_ENTER_NO_IOWAIT } else { base_flags };
     let arg_addr: u64 = 0u64;
     let arg_sz: u64 = 0u64;
     if use_ext {
@@ -1851,7 +1869,10 @@ priv fn std.sys.Uring.submit_and_wait_blocking(mut u: std.sys.Uring, min_complet
 /// caller-submitted count if `min_complete` caller CQEs are ready, any non-`ETIME`/non-`EINTR`
 /// error, or `-std.os.EINTR` otherwise (throttled, never spun); mid-wait `LIVE -> CANCELLED` wakes
 /// return immediately with the caller-submitted count if enough caller CQEs are ready or
-/// `-std.os.EINTR` otherwise. When `to_submit > 0` and a POSIX signal interrupts the wait after all
+/// `-std.os.EINTR` otherwise. Every `io_uring_enter` this ring issues passes
+/// `IORING_ENTER_NO_IOWAIT` when the kernel advertises `IORING_FEAT_NO_IOWAIT` (6.15+): the ring
+/// only queues socket operations and never disk I/O, so a blocked wait is not a real I/O wait
+/// and must not set `current->in_iowait`, which PSI io pressure charges as host I/O stall. When `to_submit > 0` and a POSIX signal interrupts the wait after all
 /// SQEs are submitted (Linux returns the submitted count rather than `-EINTR`), returns
 /// `-std.os.EINTR` instead of swallowing it as a slice timeout or completion; a partial submit
 /// (`sq_pending > 0`) returns the caller-submitted count.
