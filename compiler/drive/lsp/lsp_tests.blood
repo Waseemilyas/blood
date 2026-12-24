@@ -1269,6 +1269,15 @@ pub fn via_helper<T: std.Marker>(x: T) -> u64 {
         assert read.defs.any(|d| d.loaded && d.name.label == "StepIter")
         assert read.defs.any(|d| d.loaded && d.name.label == "HelperIter")
         assert read.defs.any(|d| d.loaded && d.name.label == "Score")
+        assert !be_w.expr_targets.is_empty()
+        for di in be_w.expr_targets.keys_view() {
+            assert di < be_w.defs.len()
+            assert !be_w.defs[di].is_upstream_std && be_w.defs[di].path == "src/main.blood"
+            match be_w.expr_targets.get_view(di) {
+                .Some(targets) => assert !targets.is_empty()
+                .None => assert false
+            }
+        }
 
         // 2a. Structural arity-erased equivalence (no `fallback_wide`): `u.only_unit()` resolves
         //     uniquely to `TagOnlyUnit`, while `u.tag_it()` sees both `TagUnit` and `TagTuple`
@@ -3978,5 +3987,73 @@ test "lsp_backend: implicit enum variants: dot calls and diagnostics (#2763)" {
             assert lt_def_at(mut fx.be, fx.lib_uri, 2, bad_src, off) is .None
         }
         assert lt_hover_at(mut fx.be, fx.lib_uri, 2, bad_src, bad_nope_off) is .None
+        assert !fx.be.expr_targets.is_empty()
+        for di in fx.be.expr_targets.keys_view() {
+            assert di < fx.be.defs.len()
+            assert !fx.be.defs[di].is_upstream_std && fx.be.uri_by_rel.contains_str(fx.be.defs[di].path)
+            match fx.be.expr_targets.get_view(di) {
+                .Some(targets) => assert !targets.is_empty()
+                .None => assert false
+            }
+        }
+    }
+}
+
+test "lsp expr_targets lives on LspBackend, prunes empty maps, and clears with index" {
+    assert std.mem.size_of<LspDefInfo>() <= 248u64
+    provide { std.os.Libc } {
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 9, b: 8, c: 7, d: 6 }, "")?
+        let be = lsp_backend_new(LspBackendConfig { identity: id })
+        defer lsp_backend_close(mut be)
+        let span = blood.lsp.ByteSpan.new(0u64, 10u64)
+        let sel = blood.lsp.ByteSpan.new(0u64, 1u64)
+        let caller_id = blood_core.DefId { hi: 1u64, lo: 1u64 }
+        let target_id = blood_core.DefId { hi: 1u64, lo: 2u64 }
+        be.defs = [
+            LspDefInfo {
+                id: caller_id, def_index: 0u64, name: "caller", display: "demo.caller",
+                path: "src/lib.blood", tag: "fn", is_upstream_std: false, has_span: true,
+                sig: "fn caller()", doc: "", span, selection_span: sel,
+            },
+            LspDefInfo {
+                id: target_id, def_index: 1u64, name: "Role", display: "demo.Role",
+                path: "src/role.blood", tag: "enum", is_upstream_std: false, has_span: true,
+                sig: "enum Role", doc: "", span, selection_span: sel,
+            },
+        ]
+        let def_id_to_idx: Map<blood_core.DefId, u64> = Map.new()
+        def_id_to_idx.insert(caller_id, 0u64)
+        def_id_to_idx.insert(target_id, 1u64)
+
+        let wants: Map<u32, LspImplicitWant> = Map.new()
+        wants.insert(3u32, LspImplicitWant { variant: "Leader", kind: .DotCall })
+        let hit = blood.lsp.LookupHit { def_index: 0u64, expr_id: .Some(3u32), span: blood.lsp.ByteSpan.new(4u64, 9u64) }
+
+        // Removal-only pass leaves no empty inner map behind.
+        let miss_hits = LspExprHits {}
+        miss_hits.resolved_enums.insert(3u32, .None)
+        lsp_apply_implicit_expr_targets(be.defs.view_of(), mut be.expr_targets, 0u64, def_id_to_idx, wants, miss_hits)
+        assert be.expr_targets.is_empty()
+        assert lsp_resolve_target(be, hit, false) is .None
+
+        // Resolved target populates only def 0 and resolves through LspBackend.expr_targets.
+        let ok_hits = LspExprHits {}
+        ok_hits.resolved_enums.insert(3u32, .Some(target_id))
+        lsp_apply_implicit_expr_targets(be.defs.view_of(), mut be.expr_targets, 0u64, def_id_to_idx, wants, ok_hits)
+        assert be.expr_targets.len() == 1u64 && !be.expr_targets.contains(1u64)
+        assert lsp_resolve_target(be, hit, false) == .Some(1u64)
+
+        // Clearing the sole target prunes the inner map entry.
+        lsp_apply_implicit_expr_targets(be.defs.view_of(), mut be.expr_targets, 0u64, def_id_to_idx, wants, miss_hits)
+        assert be.expr_targets.is_empty()
+        assert lsp_resolve_target(be, hit, false) is .None
+
+        // Out-of-bounds targets are ignored, and lsp_clear_index drops all stored maps.
+        let stale: Map<u32, u64> = Map.new()
+        stale.insert(3u32, 99u64)
+        be.expr_targets.insert(0u64, move stale)
+        assert lsp_resolve_target(be, hit, false) is .None
+        lsp_clear_index(mut be)
+        assert be.expr_targets.is_empty() && be.defs.is_empty()
     }
 }
