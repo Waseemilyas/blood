@@ -412,21 +412,22 @@ pub fn Tracks.retarget(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, to: f3
 /// transform. Reindexes in place; the table already has room after removals.
 @budget(max_heap_allocs: 0)
 priv fn drop_id(mut t: ui.engine.Tracks, id: ui.Id) {
+    if t.items.is_empty() { return }
     let kept: u64 = 0
     let removed = false
+    t.clear_flags()
     for i in 0..t.items.len() {
         let it = t.items[i]
         if it.id == id {
             removed = true
         } else {
+            t.note(it.prop)
             t.items[kept] = it
             kept = kept + 1u64
         }
     }
     if removed {
         t.items.truncate(kept)
-        t.clear_flags()
-        for i in 0..kept { t.note(t.items[i].prop) }
         reindex_in_place(mut t)
         let held: u64 = 0
         for k in 0..t.handoffs.len() {
@@ -496,15 +497,15 @@ pub fn Tracks.drop(mut t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop) {
 }
 
 @derive(Copy, Eq)
-priv enum TrackKind { Plain, Sizing, Styling, Stretching }
+priv enum Tracks.Kind { Plain, Sizing, Styling, Stretching }
 
 @inline
-priv fn track_kind(p: ui.Prop) -> TrackKind {
+priv fn track_kind(p: ui.Prop) -> Tracks.Kind {
     match p {
         .Width | .Height => .Sizing
         .Radius | .Border | .Red | .Green | .Blue | .FillAlpha => .Styling
         .OffsetW | .OffsetH => .Stretching
-        _ => .Plain
+        .X | .Y | .Alpha | .Shared | .Scroll | .Scale => .Plain
     }
 }
 
@@ -515,7 +516,7 @@ priv fn Tracks.clear_flags(mut t: Tracks) {
     t.stretching = false
 }
 
-priv fn Tracks.has_kind(t: Tracks, want: TrackKind) -> bool {
+priv fn Tracks.has_kind(t: Tracks, want: Tracks.Kind) -> bool {
     std.slice.any(t.items.view_of(), { it => track_kind(it.prop) == want })
 }
 

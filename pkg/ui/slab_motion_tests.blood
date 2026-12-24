@@ -1563,11 +1563,14 @@ test "Tracks.drop recomputes each category flag when other tracks remain" {
     t.animate(a, .Red, pose, 1.0, 0, .Inherit)
     t.animate(b, .FillAlpha, pose, 0.5, 0, .Inherit)
     t.animate(a, .OffsetW, pose, 4.0, 0, .Inherit)
+    t.animate(a, .Y, pose, 6.0, 0, .Inherit)
     t.animate(b, .X, pose, 12.0, 0, .Inherit)
     assert t.sizing && t.styling && t.stretching
 
-    // Missing track and plain track drops leave category flags intact.
+    // Missing track and plain track drops leave active category flags intact.
     drop_track_zero_alloc(mut t, a, .Border)
+    assert t.sizing && t.styling && t.stretching
+    drop_track_zero_alloc(mut t, a, .Y)
     assert t.sizing && t.styling && t.stretching
 
     drop_track_zero_alloc(mut t, a, .Width)
