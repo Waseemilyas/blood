@@ -2268,8 +2268,11 @@ test "seeded Xxh32 streaming matches one-shot xxh32 and scalar spec across chunk
 
 test "seeded block compression matches independent decoder and respects bounds" (seed: u64) {
     let t = std.tape.fresh(seed)
-    let edge_lens: [u64; 14] = [
-        0, 1, 2, 4, 11, 12, 15, 16, 31, 32, 33, EMIT_SLACK - 1, EMIT_SLACK, EMIT_SLACK + 1,
+    // Put six lengths >= 64 first so every scheduled ALL_SHAPES (including LiteralHeavy's 36-byte
+    // stamp threshold) and ACCEL_SAMPLES entry (up to 64) reaches the match finder; short edges follow.
+    let edge_lens: [u64; 17] = [
+        64, 128, 256, EMIT_SLACK - 1, EMIT_SLACK, EMIT_SLACK + 1,
+        0, 1, 2, 4, 11, 12, 15, 16, 31, 32, 33,
     ]
     let sc = CompressScratch.new()
     for trial in 0..32 {
@@ -2411,11 +2414,19 @@ test "seeded hand-encoded LZ4 blocks decode identically to reference output" (se
 
 test "seeded dictionary block compression round-trips with parity and scratch isolation" (seed: u64) {
     let t = std.tape.fresh(seed)
-    let edge_dlens: [u64; 7] = [0, 1, 3, MINMATCH, 16, 256, MAX_DISTANCE + 32]
+    // Put six dicts >= MINMATCH first with slen >= 128 so every scheduled ACCEL_SAMPLES entry reaches
+    // the dictionary match finder rather than the short-dict or literal-only fast exits.
+    let edge_dlens: [u64; 9] = [MINMATCH, 16, 64, 128, 256, MAX_DISTANCE + 32, 0, 1, 3]
     let sc = CompressScratch.new()
     for trial in 0..24 {
         let dlen = if trial < edge_dlens.len() { edge_dlens[trial] } else { t.uint_span(0, 1_024) }
-        let slen = if trial == 0 { 0 } else { t.uint_span(0, 512) }
+        let slen = if trial < ACCEL_SAMPLES.len() {
+            t.uint_span(128, 512)
+        } else if trial == ACCEL_SAMPLES.len() {
+            0
+        } else {
+            t.uint_span(0, 512)
+        }
         let dict = new_prng(dlen, seed_nonzero_u64(mut t))
         let src = seed_dict_src(mut t, dict.view_of(), slen)
         let dv = dict.view_of()
@@ -2550,7 +2561,7 @@ test "seeded block truncations and single-bit flips match reference decoder" (se
     let max_out: u64 = 1_024
     for trial in 0..16 {
         let shape = ALL_SHAPES[pick_opening_or_random(mut t, trial, ALL_SHAPES.len())]
-        let len = if trial == 0 { 0 } else { t.uint_span(1, 200) }
+        let len = if trial < ALL_SHAPES.len() { t.uint_span(36, 200) } else if trial == ALL_SHAPES.len() { 0 } else { t.uint_span(1, 200) }
         let src = seed_payload(mut t, shape, len)
         let enc = compress_block(src.view_of())?
         for cut in 0..enc.len() {
@@ -2574,7 +2585,7 @@ test "seeded single-frame truncations and bit flips fail with expected error par
     let cs_modes: [bool; 2] = [true, false]
     for trial in 0..16 {
         let shape = ALL_SHAPES[pick_opening_or_random(mut t, trial, ALL_SHAPES.len())]
-        let len = if trial == 0 { 0 } else { t.uint_span(1, 160) }
+        let len = if trial < ALL_SHAPES.len() { t.uint_span(36, 160) } else if trial == ALL_SHAPES.len() { 0 } else { t.uint_span(1, 160) }
         let has_cs = cs_modes[pick_opening_or_random(mut t, trial, cs_modes.len())]
         let bs = ALL_BLOCK_SIZES[pick_opening_or_random(mut t, trial, ALL_BLOCK_SIZES.len())]
         let opts = FrameOptions { block_size: bs, content_size: has_cs, block_checksum: true }
