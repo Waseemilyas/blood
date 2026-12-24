@@ -379,3 +379,108 @@ test "chrome bar buttons expose accessible labels and long paths/errors keep tra
     let (_, csp) = cht_render_a11y(mc)
     assert csp.contains("(+more lines)")
 }
+
+priv fn noop_chrome_on(mut _m: BtWinModel, move _msg: BtMsg, move cmds: ui.Cmds<BtMsg>) -> ui.Cmds<BtMsg> {
+    move cmds
+}
+
+priv fn count_close_tab_buttons(scene: ui.Scene<BtMsg>) -> u64 {
+    let nodes = Vec.new<ui.engine.A11yNode>()
+    let removed = Vec.new<u64>()
+    let bytes = Vec.new<u8>()
+    let _ = scene.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let count: u64 = 0
+    for nd in nodes {
+        let lo = nd.label_at.to_u64()
+        let ln = nd.label_len.to_u64()
+        if nd.role == 7 && ln > 0 && lo + ln <= bytes.len() {
+            let lbl = std.text.from_utf8_slice(bytes.view_of()[lo..lo + ln]) ?? ""
+            if lbl == "Close Tab" {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn count_visible_tab_separators(shell: ui.Window) -> u64 {
+    let count: u64 = 0
+    for q in shell.core.fb.quads {
+        let r = std.simd.f32x4.to_array(q.rect)
+        if r[2] == TAB_SEPARATOR_WIDTH_PT && r[3] == TAB_SEPARATOR_HEIGHT_PT {
+            count += 1
+        }
+    }
+    count
+}
+
+test "split dividers emit painted quads for horizontal and vertical splits" {
+    let m = cht_model()
+    let (ws, p0) = ly_workspace_new()
+    let .Some(p1) = ly_split(mut ws, .Horizontal) else { assert false; return }
+    let .Some(p2) = ly_split(mut ws, .Vertical) else { assert false; return }
+    m.ws = move ws
+    m.panes.push(cht_pane(p0))
+    m.panes.push(cht_pane(p1))
+    m.panes.push(cht_pane(p2))
+
+    let scene = ui.Scene.open<BtMsg>(256, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+
+    let saw_vertical_line = false
+    let saw_horizontal_line = false
+    for q in shell.core.fb.quads {
+        let r = std.simd.f32x4.to_array(q.rect)
+        if r[2] == BT_DIVIDER_PT && r[3] > 200.0 {
+            saw_vertical_line = true
+        }
+        if r[3] == BT_DIVIDER_PT && r[2] > 200.0 {
+            saw_horizontal_line = true
+        }
+    }
+    assert saw_vertical_line
+    assert saw_horizontal_line
+}
+
+test "inactive tabs reveal close buttons on hover and show a separator only between idle tabs" {
+    let m = cht_model()
+    let (ws, p0) = ly_workspace_new()
+    let .Some(p1) = ly_new_tab(mut ws) else { assert false; return }
+    let .Some(p2) = ly_new_tab(mut ws) else { assert false; return }
+    assert ly_select_tab(mut ws, 0)
+    m.ws = move ws
+    m.panes.push(cht_pane(p0))
+    m.panes.push(cht_pane(p1))
+    m.panes.push(cht_pane(p2))
+
+    let scene = ui.Scene.open<BtMsg>(256, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(m, mut shell, text, bt_draw_window)
+
+    // Only active tab 0 exposes Close Tab; only the boundary between idle tabs 1 and 2 draws a separator.
+    assert count_close_tab_buttons(scene) == 1
+    assert count_visible_tab_separators(shell) == 1
+
+    let tabs_id = ui.key("bt_root").child("bt_main").child("bt_bar_wrap").child("bt_bar").child("bt_tabs")
+    let .Some(tab1_before) = scene.rect_of(tabs_id.index(1)) else { assert false; return }
+    let .Some(tab2_before) = scene.rect_of(tabs_id.index(2)) else { assert false; return }
+
+    scene.input_with(
+        mut m,
+        .Move { x: tab1_before.x + tab1_before.w * 0.5, y: tab1_before.y + tab1_before.h * 0.5 },
+        bt_draw_window,
+        noop_chrome_on,
+    )
+    let _ = scene.step_with(m, mut shell, text, bt_draw_window)
+    assert count_close_tab_buttons(scene) == 2
+    assert count_visible_tab_separators(shell) == 0
+
+    let .Some(tab2_after) = scene.rect_of(tabs_id.index(2)) else { assert false; return }
+    assert tab2_after.x == tab2_before.x
+}
