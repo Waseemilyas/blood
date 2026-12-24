@@ -550,8 +550,8 @@ while IFS= read -r f; do
     compiler/lint/*_tests.blood|compiler/lint/*_test.blood|compiler/lint/*_spec.blood|compiler/lint/*/tests.blood|compiler/lint/tests.blood) ;;
     compiler/lint/rules/*) pick "compiler/lint/lint_tests.blood"; pick "compiler/drive/cli/eval_dx_tests.blood" ;;
     compiler/lint/*) pick "compiler/drive/cli/eval_dx_tests.blood" ;;
-    # pkg/verify/ shares one flat namespace whose suites do not all match module stems
-    # (e.g. shrink_cursor_tests, sweep_tests, walk_tests, conc_models_tests); expand any
+    # pkg/verify/ suites do not all match module stems (e.g. shrink_cursor_tests,
+    # sweep_tests, walk_tests, conc_models_tests); expand any
     # non-test .blood edit (including verify_walks.blood and package.blood) to the whole
     # package, while keeping test-only edits direct.
     pkg/verify/*)
