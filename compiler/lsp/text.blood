@@ -537,6 +537,24 @@ pub fn map_offset_to_old(old_text: str, new_text: str, new_offset: u64) -> u64 {
     let old_len: u64 = old_text.len()
     let new_len: u64 = new_text.len()
     let off: u64 = if new_offset > new_len { new_len } else { new_offset }
+    let (pref, suff) = common_prefix_suffix(old_text, new_text)
+    let suff_start: u64 = new_len - suff
+    let raw: u64 = if off < pref {
+        off
+    } else if off >= suff_start && (suff > 0u64 || off > pref) {
+        let from_end: u64 = new_len - off
+        old_len - from_end
+    } else {
+        pref
+    }
+    old_text.floor_char_boundary(raw)
+}
+
+/// Returns the non-overlapping longest common byte prefix and suffix lengths of `old_text` and
+/// `new_text`.
+priv fn common_prefix_suffix(old_text: str, new_text: str) -> (u64, u64) {
+    let old_len: u64 = old_text.len()
+    let new_len: u64 = new_text.len()
     let min_len: u64 = if old_len < new_len { old_len } else { new_len }
     let pref: u64 = 0u64
     while pref < min_len && old_text.byte(pref) == new_text.byte(pref) {
@@ -549,14 +567,32 @@ pub fn map_offset_to_old(old_text: str, new_text: str, new_offset: u64) -> u64 {
     while suff < max_suff && old_text.byte(old_len - 1u64 - suff) == new_text.byte(new_len - 1u64 - suff) {
         suff += 1u64
     }
-    let suff_start: u64 = new_len - suff
-    let raw: u64 = if off < pref {
-        off
-    } else if off >= suff_start && (suff > 0u64 || off > pref) {
-        let from_end: u64 = new_len - off
-        old_len - from_end
-    } else {
-        pref
+    (pref, suff)
+}
+
+/// Maps `new_offset` in `new_text` back to `old_text` only when it falls in the unchanged prefix
+/// or suffix, returning `.None` inside a non-empty edited span (including EOF after a trailing
+/// edit so appended text does not boundary-touch the previous final definition).
+///
+/// Both ends of the edited span are widened to UTF-8 scalar boundaries so replaced multi-byte
+/// scalars that share leading or trailing bytes with the old scalar count as edited.
+priv fn map_unchanged_offset_to_old(old_text: str, new_text: str, new_offset: u64) -> Option<u64> {
+    let old_len: u64 = old_text.len()
+    let new_len: u64 = new_text.len()
+    let off: u64 = if new_offset > new_len { new_len } else { new_offset }
+    let (raw_pref, raw_suff) = common_prefix_suffix(old_text, new_text)
+    let pref: u64 = old_text.floor_char_boundary(raw_pref)
+    let suff: u64 = raw_suff
+    while suff > 0u64 && (!new_text.is_char_boundary(new_len - suff) || !old_text.is_char_boundary(old_len - suff)) {
+        suff -= 1u64
     }
-    old_text.floor_char_boundary(raw)
+    let suff_start: u64 = new_len - suff
+    if off < pref {
+        return .Some(old_text.floor_char_boundary(off))
+    }
+    if off >= suff_start && (suff > 0u64 || pref == suff_start) {
+        let raw: u64 = if suff > 0u64 { old_len - (new_len - off) } else { pref }
+        return .Some(old_text.floor_char_boundary(raw))
+    }
+    .None
 }
