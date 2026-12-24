@@ -1092,7 +1092,7 @@ priv fn lsp_apply_implicit_expr_targets(
     expr_wants: Map<u32, LspImplicitWant>,
     hits: LspExprHits,
 ) {
-    let targets = expr_targets.remove(def_idx) ?? Map.new<u32, u64>()
+    let targets = expr_targets.remove(def_idx) ?? Map.new()
     let want_eids: Vec<u32> = [e for e in expr_wants.keys_view()]
     for eid in want_eids {
         let (want_name, want_kind): (str, LspImplicitKind) = match expr_wants.get_view(eid) {
