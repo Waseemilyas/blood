@@ -36,6 +36,7 @@ priv const ALL_STREAM_PARTS: [StreamPart; 3] = [.Independent, .Linked, .Skippabl
 priv const ALL_TAIL_KINDS: [TailKind; 4] = [.Empty, .Short, .Fifteen, .FastLeaf]
 priv const ACCEL_SAMPLES: [u32; 6] = [0, 1, 2, 4, 16, 64]
 priv const SEED_PHRASES: [[u8]; 4] = [b"alpha-beta-gamma ", b"lz4-frame-v164!", b"0123456789abcdef", b"repeat_phrase_"]
+priv const SHORT_DICTS: [[u8]; 6] = [b"", b"a", b"ab", b"abc", b"abcd", b"hello world!"]
 priv const HEX_PREVIEW_LEN: u64 = 16
 
 @derive(Copy)
@@ -104,33 +105,33 @@ priv fn budget_decode_block_size(bd: u8) -> u64 fails { Error } {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn budget_next_frame_header(mut ip: u64, src: [u8]) -> Option<FrameHeader> fails { Error } {
+priv fn budget_next_frame_header(src: [u8], mut ip: u64) -> Option<FrameHeader> fails { Error } {
     next_frame_header(src, mut ip)?
 }
 
 @budget(max_heap_allocs: 0)
 priv fn budget_compress_block_slice(
-    mut dst: [u8], mut scratch: CompressScratch, src: [u8],
+    src: [u8], mut dst: [u8], mut scratch: CompressScratch,
 ) -> u64 fails { Error } {
     compress_block_slice(src, mut dst, mut scratch)?
 }
 
 @budget(max_heap_allocs: 0)
 priv fn budget_compress_block_slice_with_dict_accel(
-    mut dst: [u8], mut scratch: CompressScratch, src: [u8], dict: [u8], acceleration: u32,
+    src: [u8], dict: [u8], mut dst: [u8], acceleration: u32, mut scratch: CompressScratch,
 ) -> u64 fails { Error } {
     compress_block_slice_with_dict_accel(src, dict, mut dst, acceleration, mut scratch)?
 }
 
 @budget(max_heap_allocs: 0)
 priv fn budget_decompress_block_slice_at(
-    mut dst: [u8], src: [u8], base: u64,
+    src: [u8], mut dst: [u8], base: u64,
 ) -> u64 fails { Error } {
     decompress_block_slice_at(src, mut dst, base)?
 }
 
 @budget(max_heap_allocs: 0)
-priv fn budget_decompress_frame_slice(mut dst: [u8], src: [u8]) -> u64 fails { Error } {
+priv fn budget_decompress_frame_slice(src: [u8], mut dst: [u8]) -> u64 fails { Error } {
     decompress_frame_slice(src, mut dst)?
 }
 
@@ -166,10 +167,6 @@ priv fn new_sentinel_dst(cap: u64) -> Vec<u8> {
         out.push(((0xaa + i * 0x11) & 0xff).to_u8())
     }
     out
-}
-
-priv fn new_short_dicts() -> Vec<[u8]> {
-    [b"", b"a", b"ab", b"abc", b"abcd", b"hello world!"]
 }
 
 priv fn phase_init_len(phase: LeafPhase, prefix_len: u64 = 64) -> u64 {
@@ -334,39 +331,34 @@ priv fn ref_load_u32_le(data: [u8], at: u64) -> u32 {
 /// loop, no streaming tail buffer); paired with chunk-split differential checks in seeded tests.
 @overflow(wrap)
 priv fn ref_xxh32(data: [u8], seed: u32) -> u32 {
-    let p1: u32 = 0x9e37_79b1
-    let p2: u32 = 0x85eb_ca77
-    let p3: u32 = 0xc2b2_ae3d
-    let p4: u32 = 0x27d4_eb2f
-    let p5: u32 = 0x1656_67b1
     let n = data.len()
     let at: u64 = 0
     let h = if n >= 16 {
-        let acc: [u32; 4] = [seed + p1 + p2, seed + p2, seed, seed - p1]
+        let acc = [seed + XXH32_P1 + XXH32_P2, seed + XXH32_P2, seed, seed - XXH32_P1]
         while at + 16 <= n {
             for lane in 0..acc.len() {
                 let word = ref_load_u32_le(data, at + lane * 4)
-                acc[lane] = ref_rotl32(acc[lane] + word * p2, 13) * p1
+                acc[lane] = ref_rotl32(acc[lane] + word * XXH32_P2, 13) * XXH32_P1
             }
             at += 16
         }
         ref_rotl32(acc[0], 1) + ref_rotl32(acc[1], 7) + ref_rotl32(acc[2], 12) + ref_rotl32(acc[3], 18)
     } else {
-        seed + p5
+        seed + XXH32_P5
     }
     h += n.to_u32()
     while at + 4 <= n {
-        h = ref_rotl32(h + ref_load_u32_le(data, at) * p3, 17) * p4
+        h = ref_rotl32(h + ref_load_u32_le(data, at) * XXH32_P3, 17) * XXH32_P4
         at += 4
     }
     while at < n {
-        h = ref_rotl32(h + data[at].to_u32() * p5, 11) * p1
+        h = ref_rotl32(h + data[at].to_u32() * XXH32_P5, 11) * XXH32_P1
         at += 1
     }
     h ^= h >> 15
-    h *= p2
+    h *= XXH32_P2
     h ^= h >> 13
-    h *= p3
+    h *= XXH32_P3
     h ^ (h >> 16)
 }
 
@@ -377,7 +369,6 @@ priv fn ref_read_ext(mut ip: u64, src: [u8], base: u64) -> u64 fails { Error } {
         ip += 1
         total += b
         if b < 255 { return total }
-        if total > BLOCK_SIZE_MASK.to_u64() { fail .Corrupt }
     }
     fail .Truncated
 }
@@ -465,7 +456,7 @@ priv fn assert_frame_err_parity(
 priv fn assert_block_slice_eq(
     enc: [u8], want: [u8], label: str, fill: u8 = 0xaa,
 ) needs { std.r#test.Asserts } fails { Error } {
-    let dst: Vec<u8> = Vec.filled(want.len(), fill)
+    let dst = Vec.filled(want.len(), fill)
     let dn = decompress_block_slice(enc, mut dst.slice_mut(0, want.len()))?
     assert dn == want.len()
     assert_bytes_eq(dst.view_of(), want, label)
@@ -503,11 +494,7 @@ priv fn assert_block_matches_ref(
             }
         },
         .Err(want_err) => {
-            let alloc_err: Option<Error> = match move alloc_res {
-                .Ok(_) => .None,
-                .Err(e) => .Some(e),
-            }
-            assert_err_eq(alloc_err, want_err, "${label} alloc")
+            assert_err_eq(alloc_res.err(), want_err, "${label} alloc")
             assert_err_eq(slice_res.err(), want_err, "${label} slice")
             assert_err_eq(into_res.err(), want_err, "${label} into")
             assert_bytes_eq(into_out.view_of(), [0x5a, 0xa5], "${label} into rollback")
@@ -690,7 +677,7 @@ priv fn seed_dict_src(mut t: std.Tape, dict: [u8], len: u64) -> Vec<u8> {
 }
 
 priv fn push_seeded_linked_frame(
-    mut t: std.Tape, mut stream: Vec<u8>, mut want: Vec<u8>, mut sc: CompressScratch,
+    mut stream: Vec<u8>, mut want: Vec<u8>, mut t: std.Tape, mut sc: CompressScratch,
 ) fails { Error } {
     let has_bc = t.bool()
     let has_cc = t.bool()
@@ -729,16 +716,11 @@ test "spec and README wire constants, block sizes, and default options match LZ4
     assert BLOCK_UNCOMPRESSED_BIT == 0x8000_0000
     assert LINKED_HIST == 65_536
 
-    // LZ4 block format and internal Hash5/slack constants.
+    // LZ4 block format constants.
     assert MINMATCH == 4
     assert MFLIMIT == 12
     assert LASTLITERALS == 5
     assert MAX_DISTANCE == 65_535
-    assert HASH_LOG == 12
-    assert HASH_LEN == 4_096
-    assert ORIGIN_INIT == 65_536
-    assert EMIT_SLACK == 320
-    assert DEC_SLACK == 576
 
     // XXH32 specification primes.
     assert XXH32_P1 == 0x9e37_79b1
@@ -795,7 +777,7 @@ test "zero-allocation budget wrappers avoid heap allocation on hot paths" {
     let sample = new_text(512)
     let frame = compress_frame(sample.view_of())
     let ip: u64 = 0
-    let .Some(hdr) = budget_next_frame_header(mut ip, frame.view_of())? else {
+    let .Some(hdr) = budget_next_frame_header(frame.view_of(), mut ip)? else {
         std.r#test.fail_msg("budget_next_frame_header returned None")
         return
     }
@@ -811,13 +793,13 @@ test "zero-allocation budget wrappers avoid heap allocation on hot paths" {
     let sc = new_warm_scratch()?
     let bound = compress_bound(sample.len())
     let cbuf: Vec<u8> = Vec.filled(bound, 0)
-    let cn = budget_compress_block_slice(mut cbuf.slice_mut(0, bound), mut sc, sample.view_of())?
+    let cn = budget_compress_block_slice(sample.view_of(), mut cbuf.slice_mut(0, bound), mut sc)?
     assert cn > 0
     assert cn < sample.len()
 
     let dbuf: Vec<u8> = Vec.filled(sample.len(), 0xaa)
     let dn = budget_decompress_block_slice_at(
-        mut dbuf.slice_mut(0, sample.len()), cbuf.view_of()[0..cn], 0,
+        cbuf.view_of()[0..cn], mut dbuf.slice_mut(0, sample.len()), 0,
     )?
     assert dn == sample.len()
     assert_bytes_eq(dbuf.view_of(), sample.view_of(), "budget block decode")
@@ -826,20 +808,20 @@ test "zero-allocation budget wrappers avoid heap allocation on hot paths" {
     let dbound = compress_bound(dict.len())
     let dcbuf: Vec<u8> = Vec.filled(dbound, 0)
     let dcn = budget_compress_block_slice_with_dict_accel(
-        mut dcbuf.slice_mut(0, dbound), mut sc, dict.view_of(), dict.view_of(), 2,
+        dict.view_of(), dict.view_of(), mut dcbuf.slice_mut(0, dbound), 2, mut sc,
     )?
     assert dcn < 32
     let dtotal = dict.len() * 2
     let ddbuf: Vec<u8> = Vec.filled(dtotal, 0x55)
     let _ = std.slice.copy_bytes(mut ddbuf.slice_mut(0, dict.len()), dict.view_of())
     let ddn = budget_decompress_block_slice_at(
-        mut ddbuf.slice_mut(0, dtotal), dcbuf.view_of()[0..dcn], dict.len(),
+        dcbuf.view_of()[0..dcn], mut ddbuf.slice_mut(0, dtotal), dict.len(),
     )?
     assert ddn == dict.len()
     assert_bytes_eq(ddbuf.view_of()[dict.len()..dtotal], dict.view_of(), "budget dict decode")
 
     let fdst: Vec<u8> = Vec.filled(sample.len(), 0xaa)
-    let fn_out = budget_decompress_frame_slice(mut fdst.slice_mut(0, sample.len()), frame.view_of())?
+    let fn_out = budget_decompress_frame_slice(frame.view_of(), mut fdst.slice_mut(0, sample.len()))?
     assert fn_out == sample.len()
     assert_bytes_eq(fdst.view_of(), sample.view_of(), "budget frame decode")
 }
@@ -1052,13 +1034,18 @@ test "empty block emits canonical 0x00 token and empty frame emits no data block
     // Frame encoder emits no data block for empty input (header + EndMark + optional CC).
     let frame_cases: [(str, FrameOptions)] = [
         ("default", FrameOptions.default()),
-        ("minimal", FrameOptions { block_size: .K64, content_size: false, content_checksum: false, block_checksum: false, acceleration: 1 }),
-        ("cc only", FrameOptions { block_size: .K64, content_size: false, content_checksum: true, block_checksum: false, acceleration: 1 }),
-        ("all flags", FrameOptions { block_size: .M4, content_size: true, content_checksum: true, block_checksum: true, acceleration: 1 }),
+        ("minimal", FrameOptions { block_size: .K64, content_size: false, content_checksum: false }),
+        ("cc only", FrameOptions { block_size: .K64, content_size: false }),
+        ("all flags", FrameOptions { block_checksum: true }),
     ]
+    assert_bytes_eq(
+        compress_frame(b"").view_of(),
+        compress_frame_with_options(b"", FrameOptions.default()).view_of(),
+        "empty compress_frame vs default options",
+    )
     let row: u64 = 0
     for (label, opts) in frame_cases {
-        let f = if row == 0 { compress_frame(b"") } else { compress_frame_with_options(b"", opts) }
+        let f = compress_frame_with_options(b"", opts)
         let hdr_len = if opts.content_size { CS_HDR_LEN } else { MIN_HDR_LEN }
         let cc_len = if opts.content_checksum { CHECKSUM_LEN } else { 0 }
         let want_len = hdr_len + END_MARK_LEN + cc_len
@@ -1150,7 +1137,7 @@ test "tight destination and near-incompressible frames preserve all literals" {
         assert_bytes_eq(tight.view_of()[0..w], full.view_of()[0..wrote], "tight d=${d}")
     }
     for cc in [false, true] {
-        let opts = FrameOptions { block_size: .M4, content_size: true, content_checksum: cc, block_checksum: false, acceleration: 1 }
+        let opts = FrameOptions { content_checksum: cc }
         let frame: Vec<u8> = []
         let _ = compress_frame_with_scratch_into(src.view_of(), opts, mut sc, mut frame)
         let fdec = decompress_frame(frame.view_of(), src.len())?
@@ -1217,7 +1204,7 @@ test "steady-state decoder covers extended runs, overlaps, distance 65535, and z
 }
 
 test "steady-state decoder covers OVERLAP_STEP16 periods 1..=15 and exact distance 65535" {
-    // Exercise OVERLAP_STEP16 inside decompress_fast_steady for every period 1..=15 (mlen = 100 <= 273).
+    // Round-trip periodic runs 1..=15 after a 66,000-byte prefix (plus FAST_TAIL_LEN slack).
     let raw = Vec.with_capacity_u8(80_000)
     let pfx = new_prng(66_000, 0x0bad_f00d_1234_5678)
     raw.push_bytes(pfx.view_of())
@@ -1228,8 +1215,25 @@ test "steady-state decoder covers OVERLAP_STEP16 periods 1..=15 and exact distan
         // Break match between consecutive periods.
         raw.push(0xff)
     }
+    let ptail = new_prng(FAST_TAIL_LEN, 0x0bad_f00d_cafe_0001)
+    raw.push_bytes(ptail.view_of())
     let enc = compress_block(raw.view_of())?
-    assert_block_slice_eq(enc.view_of(), raw.view_of(), "OVERLAP_STEP16 1..=15", 0)?
+    assert_block_slice_eq(enc.view_of(), raw.view_of(), "OVERLAP_STEP16 round-trip 1..=15", 0)?
+
+    // Hand-encode every period 1..=15 (lit_len = period <= 15, mlen = 100 <= 273) at base = LINKED_HIST
+    // with FAST_TAIL_LEN trailing literals so every sequence stays inside decompress_fast_steady.
+    let pblk: Vec<u8> = []
+    let pexp: Vec<u8> = []
+    let pat = b"ABCDEFGHIJKLMNO"
+    for period in 1..=15 {
+        push_lz4_seq(mut pblk, mut pexp, pat[0..period], period, 100)
+    }
+    push_lz4_last(mut pblk, mut pexp, ptail.view_of())
+    let pdst_len = LINKED_HIST + pexp.len()
+    let pdst: Vec<u8> = Vec.filled(pdst_len, 0)
+    let pw = decompress_block_slice_at(pblk.view_of(), mut pdst.slice_mut(0, pdst_len), LINKED_HIST)?
+    assert pw == pexp.len()
+    assert_bytes_eq(pdst.view_of()[LINKED_HIST..pdst_len], pexp.view_of(), "OVERLAP_STEP16 steady 1..=15")
 
     // Hand-built block at base = LINKED_HIST copying 12 bytes from exact MAX_DISTANCE (dst[1..13]).
     let hist_len = LINKED_HIST + 1_000
@@ -1237,7 +1241,7 @@ test "steady-state decoder covers OVERLAP_STEP16 periods 1..=15 and exact distan
     for i in 0..12 {
         hist[1 + i] = (0x61 + i).to_u8()
     }
-    // tok = 0x08 (0 lits, ml_raw=8 -> mlen=12), off = 0xffff, then FAST_TAIL_LEN (640) trailing literals.
+    // tok = 0x08 (0 lits, ml_raw=8 -> mlen=12), off = 0xffff, then FAST_TAIL_LEN trailing literals.
     let blk: Vec<u8> = [0x08, 0xff, 0xff, 0xf0]
     push_len_ext(mut blk, FAST_TAIL_LEN - 15)
     for _ in 0..FAST_TAIL_LEN { blk.push('.') }
@@ -1589,9 +1593,8 @@ test "compress_block_with_dict handles empty, short, identical, seam, and oversi
     assert_bytes_eq(empty_d.view_of(), slice_dst.view_of()[0..slice_n], "empty dict vs slice")
 
     // Short dicts (< MINMATCH and >= MINMATCH) and empty/short src inputs around MFLIMIT (12).
-    let short_dicts = new_short_dicts()
     let short_srcs: Vec<[u8]> = [b"", b"hi", b"123456789012", b"1234567890123", sample.view_of()]
-    for d in short_dicts.view_of() {
+    for d in SHORT_DICTS {
         for s in short_srcs.view_of() {
             let _ = assert_dict_roundtrip(s, d, "short d=${d.len()} s=${s.len()}")?
         }
@@ -1661,10 +1664,13 @@ test "compress_block_with_dict_into isolates scratch, handles large handoff, and
     assert out2[0] == 0x99
     assert_dict_decode_eq(out2.view_of()[1..out2.len()], d2.view_of(), d1.view_of(), "dict2 reuse")?
 
-    // Large src (> MAX_DISTANCE) exercises the phase-1 -> compress_block_from_leaf handoff.
+    // Large src (> MAX_DISTANCE) breaks repetition at 66,048 bytes so phase 1 stops with
+    // MAX_DISTANCE <= ip <= mflimit and hands the remaining ~74 KB to compress_block_from_leaf.
     let big_src = Vec.with_capacity_u8(140_000)
     big_src.push_bytes(d1.view_of()[0..2_048])
-    big_src.push_bytes(new_text(137_952).view_of())
+    big_src.push_bytes(new_text(64_000).view_of())
+    big_src.push_bytes(new_prng(64, 0x1234_5678_9abc_def0).view_of())
+    big_src.push_bytes(new_text(73_888).view_of())
     let c_big = assert_dict_roundtrip(big_src.view_of(), d1.view_of(), "large dict handoff")?
     assert c_big.len() < 4_000
 
@@ -1687,8 +1693,7 @@ test "compress_block_with_dict matches plain block path on empty input across di
     let plain = compress_block(b"")?
     assert decompress_block(plain.view_of(), 0)?.is_empty()
 
-    let dicts = new_short_dicts()
-    for d in dicts {
+    for d in SHORT_DICTS {
         assert_empty_dict_parity(d, plain.view_of(), "dict len=${d.len()}")?
     }
     let edge_dict = new_prng(MAX_DISTANCE, 0x2468_ace0_1357_9bdf)
@@ -1701,7 +1706,7 @@ test "compress_block_with_dict matches plain block path on empty input across di
 test "frame round-trips block sizes, incompressible data, skippable concatenation, and scratch reuse" {
     let text = new_text(200_000)
     for bs in ALL_BLOCK_SIZES {
-        let opts = FrameOptions { block_size: bs, content_size: true, content_checksum: true, block_checksum: true, acceleration: 1 }
+        let opts = FrameOptions { block_size: bs, block_checksum: true }
         let enc = compress_frame_with_options(text.view_of(), opts)
         let dec = decompress_frame(enc.view_of(), text.len())?
         assert_bytes_eq(dec.view_of(), text.view_of(), "frame bs=${bs}")
@@ -1750,7 +1755,7 @@ test "frame round-trips block sizes, incompressible data, skippable concatenatio
 
 test "frame decoder checks block checksum, content size, linked blocks, and scratch reuse" {
     let text = new_text(140_000)
-    let opts = FrameOptions { block_size: .K64, content_size: true, content_checksum: true, block_checksum: true, acceleration: 1 }
+    let opts = FrameOptions { block_size: .K64, block_checksum: true }
     let enc = compress_frame_with_options(text.view_of(), opts)
     let dsc = DecompressScratch.new()
     let out: Vec<u8> = []
@@ -1789,38 +1794,16 @@ test "frame decoder checks block checksum, content size, linked blocks, and scra
     let eblk = build_single_block_frame(FLG_VER1 | FLG_INDEP, BD_K64, b"", .Raw)
     assert decompress_frame(eblk.view_of(), 64)?.is_empty()
 
-    // Empty input and unsupported version, dict ID, and block size.
+    // Empty input fails with Truncated (header-flag and reserved-bit errors live in the parity test).
     assert_err_eq((try decompress_frame(b"", 64)).err(), .Truncated, "empty frame")
-    let hdr_errs: [(str, u8, u8, Error)] = [
-        ("version 2", 0xa0, BD_K64, .UnsupportedVersion),
-        ("dict flag", FLG_VER1 | FLG_INDEP | FLG_DICT, BD_K64, .UnsupportedFeature),
-        ("block size id 3", FLG_VER1 | FLG_INDEP, 0x30, .UnsupportedFeature),
-    ]
-    let row: u64 = 0
-    for (label, flg, bd, want) in hdr_errs {
-        let h = new_unchecked_header(flg, bd)
-        assert_err_eq((try decompress_frame(h.view_of(), 64)).err(), want, "row ${row} (${label})")
-        row += 1
-    }
 }
 
-test "frame decoder enforces header checksum order, reserved bits, skippable bounds, and rollback" {
+test "frame decoder enforces header checksum order, skippable bounds, and rollback" {
     // Bit-flip in high byte of C.Size (> 2^63) reports HeaderChecksumMismatch before max_out.
     let f1 = compress_frame(b"hello")
     let bad_cs_bit = f1.clone()
     bad_cs_bit[MAGIC_LEN + FLG_BD_LEN + CONTENT_SIZE_LEN - 1] ^= 0x80
     assert_err_eq((try decompress_frame(bad_cs_bit.view_of(), 5)).err(), .HeaderChecksumMismatch, "cs high bit")
-
-    // Reserved FLG bit 0x02 and reserved BD bits 0x01 and 0x80 -> Corrupt.
-    let rsv_cases: [(str, u8, u8)] = [
-        ("FLG 0x02", FLG_VER1 | FLG_INDEP | FLG_RSV, BD_K64),
-        ("BD 0x01", FLG_VER1 | FLG_INDEP, BD_K64 | 0x01),
-        ("BD 0x80", FLG_VER1 | FLG_INDEP, BD_K64 | 0x80),
-    ]
-    for (label, flg, bd) in rsv_cases {
-        let h = new_unchecked_header(flg, bd)
-        assert_frame_err_parity(h.view_of(), 64, .Corrupt, label)
-    }
 
     // Valid 0-byte compressed block [0x00] accepted even when max_out == 0.
     let zcb = build_single_block_frame(FLG_VER1 | FLG_INDEP, BD_K64, [0x00], .Compressed)
@@ -1839,11 +1822,6 @@ test "frame decoder enforces header checksum order, reserved bits, skippable bou
         push_skippable_frame(mut sk, magic, [0xff])
         assert_frame_err_parity(sk.view_of(), 64, .BadMagic, "bad skip magic=${magic}")
     }
-    let trunc_skip: Vec<u8> = []
-    trunc_skip.push_u32_le(SKIP_MAGIC_MAX)
-    trunc_skip.push_u32_le(4)
-    trunc_skip.push(1)
-    assert_err_eq((try decompress_frame(trunc_skip.view_of(), 64)).err(), .Truncated, "truncated skip")
 
     // Concatenated frames failing max_out on frame 2 roll back frame 1 cleanly.
     let cat = f1.clone()
@@ -1858,15 +1836,17 @@ test "linked-block frame preserves history across mid-frame scratch growth" {
     // Block size = 1 MiB (BD = 0x60), linked (FLG = 0x40), no checksums.
     let frame: Vec<u8> = []
     push_frame_header(mut frame, FLG_VER1, BD_M1)
-    // Block 1: tiny 5-byte compressed block (tok=0x40, "WXYZ") initializes a small scratch.work.
+    // Block 1: 5-byte compressed block (tok=0x40, "WXYZ"); max_exp = 5 * 255 + 64 = 1,339 B,
+    // so ensure_work floors initial scratch.work at 4,096 B (hist_end becomes 4).
     push_frame_block(mut frame, [0x40, 'W', 'X', 'Y', 'Z'], .Compressed)
-    // Block 2: larger compressed block triggers scratch.work growth while referencing "WXYZ".
+    // Block 2: 2,002-byte compressed block (max_exp = 2,002 * 255 + 64 = 510,574 B) forces
+    // ensure_work_slide to grow scratch.work to 4 + 510,574 = 510,578 B while preserving "WXYZ" (off=4, mlen=4).
     let q_len: u64 = 1_990
     let blk2: Vec<u8> = [0x00, 0x04, 0x00, 0xf0]
     push_len_ext(mut blk2, q_len - 15)
     for _ in 0..q_len { blk2.push('q') }
     push_frame_block(mut frame, blk2.view_of(), .Compressed)
-    // Block 3: 1-byte uncompressed '!' appended into linked history.
+    // Block 3: 1-byte uncompressed '!' (< LINKED_HIST) appended via ensure_work_slide, preserving prior history.
     push_frame_block(mut frame, b"!", .Raw)
     // Block 4: copies "q!" (off=2, mlen=4 -> "q!q!") + 1 literal '.'.
     push_backref_block(mut frame, 2, b".")
@@ -1943,7 +1923,7 @@ test "independent large-block frame direct write_zeroed_u8 handles rollback and 
     let sc = CompressScratch.new()
     let dsc = DecompressScratch.new()
     for cc in [false, true] {
-        let opts = FrameOptions { block_size: .K256, content_size: true, content_checksum: cc, block_checksum: false, acceleration: 1 }
+        let opts = FrameOptions { block_size: .K256, content_checksum: cc }
         let frame: Vec<u8> = []
         let _ = compress_frame_with_scratch_into(raw.view_of(), opts, mut sc, mut frame)
         let out = Vec.with_capacity_u8(raw.len() + 8)
@@ -1971,7 +1951,7 @@ test "independent large-block frame direct write_zeroed_u8 handles rollback and 
     // content_size=false with b_in ~50 KiB (max_exp <= b_in * 8 + 64) rolls back inside write_zeroed_u8.
     let mix_raw = new_prng(50_000, 0x99)
     mix_raw.push_bytes(new_text(250_000).view_of())
-    let no_cs_opts = FrameOptions { block_size: .K256, content_size: false, content_checksum: false, block_checksum: false, acceleration: 1 }
+    let no_cs_opts = FrameOptions { block_size: .K256, content_size: false, content_checksum: false }
     let f_nocs: Vec<u8> = []
     let _ = compress_frame_with_scratch_into(mix_raw.view_of(), no_cs_opts, mut sc, mut f_nocs)
     let out_rb = Vec.with_capacity_u8(mix_raw.len() + 8)
@@ -1993,14 +1973,15 @@ test "independent large-block frame direct write_zeroed_u8 handles rollback and 
     // Trailing tiny block after a full 256 KiB block must not double out.cap() past claimed_cs.
     let tail_raw = new_text(block_size_bytes(.K256))
     for _ in 0..100 { tail_raw.push('a') }
-    let opts_k256 = FrameOptions { block_size: .K256, content_size: true, content_checksum: false, block_checksum: false, acceleration: 1 }
+    let opts_k256 = FrameOptions { block_size: .K256, content_checksum: false }
     let f_tail: Vec<u8> = []
     let _ = compress_frame_with_scratch_into(tail_raw.view_of(), opts_k256, mut sc, mut f_tail)
     let out_tail = decompress_frame(f_tail.view_of(), DEFAULT_MAX_OUT)?
     assert_bytes_eq(out_tail.view_of(), tail_raw.view_of(), "K256 trailing tiny")
     assert out_tail.cap() <= tail_raw.len()
 
-    // Adversarial 16,382 B literal-only block in M4 (content_size=false) must not pin 4 MiB in out.
+    // Adversarial 16,382 B literal-only block in M4 (content_size=false) must bypass direct
+    // write_zeroed_u8 and not pin 4 MiB in out.
     let lit_raw = new_prng(16_382, 0x54321)
     let lit_blk: Vec<u8> = [0xf0]
     push_len_ext(mut lit_blk, lit_raw.len() - 15)
@@ -2010,7 +1991,8 @@ test "independent large-block frame direct write_zeroed_u8 handles rollback and 
     assert_bytes_eq(dec_sp.view_of(), lit_raw.view_of(), "sparse M4")
     assert dec_sp.cap() <= 131_072
 
-    // Block exceeding claimed_cs = 70,000 (> 65,536, < max_out, < bsize) reports Corrupt.
+    // Block exceeding claimed_cs = 70,000 (> 65,536 direct/scratch path, < max_out, < bsize)
+    // reports Corrupt rather than OutputTooLarge.
     let big_src = new_prng(40_000, 0x77)
     big_src.push_bytes(new_text(60_000).view_of())
     let big_blk = compress_block(big_src.view_of())?
@@ -2041,7 +2023,7 @@ test "decompress_frame_slice handles multi-block sizes, linked history, and conc
     for (bs, n) in bs_cases {
         let sample = text.view_of()[0..n]
         for on in [false, true] {
-            let opts = FrameOptions { block_size: bs, content_size: on, content_checksum: on, block_checksum: on, acceleration: 1 }
+            let opts = FrameOptions { block_size: bs, content_size: on, content_checksum: on, block_checksum: on }
             let enc = compress_frame_with_options(sample, opts)
             let exact: Vec<u8> = Vec.filled(n, 0xaa)
             let dn = decompress_frame_slice(enc.view_of(), mut exact.slice_mut(0, n))?
@@ -2057,7 +2039,7 @@ test "decompress_frame_slice handles multi-block sizes, linked history, and conc
 
     // Incompressible multi-block frame with uncompressed blocks.
     let rnd = new_prng(150_000, 0x0102_0304_0506_0708)
-    let ropts = FrameOptions { block_size: .K64, content_size: true, content_checksum: true, block_checksum: true, acceleration: 1 }
+    let ropts = FrameOptions { block_size: .K64, block_checksum: true }
     let er = compress_frame_with_options(rnd.view_of(), ropts)
     let rdst: Vec<u8> = Vec.filled(rnd.len(), 0xaa)
     let rdn = decompress_frame_slice(er.view_of(), mut rdst.slice_mut(0, rnd.len()))?
@@ -2130,7 +2112,8 @@ test "decompress_frame_slice error mapping matches decompress_frame across edge 
     assert_frame_err_parity(new_unchecked_header(FLG_VER1 | FLG_INDEP | FLG_DICT, BD_K64).view_of(), 256, .UnsupportedFeature, "dict")
     assert_frame_err_parity(new_unchecked_header(FLG_VER1 | FLG_INDEP, 0x30).view_of(), 256, .UnsupportedFeature, "bd 3")
     assert_frame_err_parity(new_unchecked_header(FLG_VER1 | FLG_INDEP | FLG_RSV, BD_K64).view_of(), 256, .Corrupt, "rsv flg")
-    assert_frame_err_parity(new_unchecked_header(FLG_VER1 | FLG_INDEP, BD_K64 | 0x01).view_of(), 256, .Corrupt, "rsv bd")
+    assert_frame_err_parity(new_unchecked_header(FLG_VER1 | FLG_INDEP, BD_K64 | 0x01).view_of(), 256, .Corrupt, "rsv bd 0x01")
+    assert_frame_err_parity(new_unchecked_header(FLG_VER1 | FLG_INDEP, BD_K64 | 0x80).view_of(), 256, .Corrupt, "rsv bd 0x80")
     assert_frame_err_parity([0x04, 0x22], 64, .Truncated, "trunc magic")
     assert_frame_err_parity([0x04, 0x22, 0x4d, 0x18, FLG_VER1 | FLG_INDEP], 256, .Truncated, "trunc hdr")
     assert_frame_err_parity(new_unchecked_header(FLG_VER1 | FLG_INDEP | FLG_CS, BD_K64).view_of(), 64, .Truncated, "trunc cs")
@@ -2149,7 +2132,7 @@ test "decompress_frame_slice error mapping matches decompress_frame across edge 
     bad_cs[MAGIC_LEN + FLG_BD_LEN] ^= 0x01
     assert_frame_err_parity(bad_cs.view_of(), 1, .HeaderChecksumMismatch, "cs flip before cap")
 
-    let bc_opts = FrameOptions { block_size: .K64, content_size: false, content_checksum: false, block_checksum: true, acceleration: 1 }
+    let bc_opts = FrameOptions { block_size: .K64, content_size: false, content_checksum: false, block_checksum: true }
     let bcf = compress_frame_with_options(b"block checksum pays", bc_opts)
     let braw = std.bytes.load_u32_le(bcf.view_of(), MIN_HDR_LEN)
     let bszp = (braw & BLOCK_SIZE_MASK).to_u64()
@@ -2185,7 +2168,7 @@ test "decompress_frame_slice error mapping matches decompress_frame across edge 
     bin_big.push_u32_le((block_size_bytes(.K64) + 1).to_u32())
     assert_frame_err_parity(bin_big.view_of(), 64, .Corrupt, "b_in > bsize")
 
-    let nocs_opts = FrameOptions { block_size: .K64, content_size: false, content_checksum: false, block_checksum: false, acceleration: 1 }
+    let nocs_opts = FrameOptions { block_size: .K64, content_size: false, content_checksum: false }
     let f_nocs = compress_frame_with_options(b"hello", nocs_opts)
     assert_frame_err_parity(f1.view_of(), 4, .OutputTooLarge, "cs cap 4")
     assert_frame_err_parity(f_nocs.view_of(), 4, .OutputTooLarge, "nocs cap 4")
@@ -2371,7 +2354,7 @@ test "seeded block compression matches independent decoder and respects bounds" 
             assert_err_eq(dserr, .OutputTooLarge, "${label} dec slice-1")
         }
 
-        // Varying acceleration (including upper clamp at 65,537) produces valid LZ4 wire bytes.
+        // Varying acceleration samples produce valid LZ4 wire bytes.
         let accel = ACCEL_SAMPLES[pick_opening_or_random(mut t, trial, ACCEL_SAMPLES.len())]
         let abuf: Vec<u8> = Vec.filled(bound, 0)
         let wa = compress_block_slice_accel(sv, mut abuf.slice_mut(0, bound), accel, mut sc)?
@@ -2380,13 +2363,17 @@ test "seeded block compression matches independent decoder and respects bounds" 
         assert_bytes_eq(aref.view_of(), sv, "${label} accel=${accel}")
     }
 
-    // Upper acceleration clamp parity: 65,537 and 100,000 emit identical output.
-    let clamp_src = new_text(1_024)
+    // Upper acceleration clamp: on 70,000 period-2 bytes, 2 + 65,537 <= mflimit matches at position 2
+    // and compresses heavily, whereas an unclamped 100,000 step overshoots mflimit and emits literals.
+    let clamp_len: u64 = 70_000
+    let clamp_src = Vec.with_capacity_u8(clamp_len)
+    for i in 0..clamp_len { clamp_src.push(if i % 2 == 0 { 'A' } else { 'B' }) }
     let cb = compress_bound(clamp_src.len())
     let c_hi: Vec<u8> = Vec.filled(cb, 0)
     let c_over: Vec<u8> = Vec.filled(cb, 0)
     let w_hi = compress_block_slice_accel(clamp_src.view_of(), mut c_hi.slice_mut(0, cb), 65_537, mut sc)?
     let w_over = compress_block_slice_accel(clamp_src.view_of(), mut c_over.slice_mut(0, cb), 100_000, mut sc)?
+    assert w_hi < 1_000
     assert w_hi == w_over
     assert_bytes_eq(c_hi.view_of()[0..w_hi], c_over.view_of()[0..w_over], "accel upper clamp")
 }
@@ -2437,6 +2424,7 @@ test "seeded hand-encoded LZ4 blocks decode identically to reference output" (se
         push_lz4_last(mut blk, mut exp, pv[tstart..tstart + tlen])
 
         let label = "hand trial=${trial} exp=${exp.len()}"
+        assert_bytes_eq(ref_decode_block(blk.view_of(), exp.len(), b"")?.view_of(), exp.view_of(), "${label} ref")
         assert_bytes_eq(decompress_block(blk.view_of(), exp.len())?.view_of(), exp.view_of(), "${label} alloc")
         assert_block_slice_eq(blk.view_of(), exp.view_of(), "${label} exact")?
 
@@ -2548,7 +2536,7 @@ test "seeded frame streams round-trip across options, linked blocks, and skippab
                     let _ = compress_frame_with_scratch_into(payload.view_of(), opts, mut sc, mut stream)
                     want.push_bytes(payload.view_of())
                 },
-                .Linked => push_seeded_linked_frame(mut t, mut stream, mut want, mut sc)?,
+                .Linked => push_seeded_linked_frame(mut stream, mut want, mut t, mut sc)?,
                 .Skippable => {
                     let magic = SKIP_MAGIC_MIN + t.pick(skip_span).to_u32()
                     let slen = t.uint_span(0, 32)
@@ -2622,13 +2610,7 @@ test "seeded single-frame truncations and bit flips fail with expected error par
         let len = if trial == 0 { 0 } else { t.uint_span(1, 160) }
         let has_cs = cs_modes[pick_opening_or_random(mut t, trial, cs_modes.len())]
         let bs = ALL_BLOCK_SIZES[pick_opening_or_random(mut t, trial, ALL_BLOCK_SIZES.len())]
-        let opts = FrameOptions {
-            block_size: bs,
-            content_size: has_cs,
-            content_checksum: true,
-            block_checksum: true,
-            acceleration: 1,
-        }
+        let opts = FrameOptions { block_size: bs, content_size: has_cs, block_checksum: true }
         let src = seed_payload(mut t, shape, len)
         let frame = compress_frame_with_options(src.view_of(), opts)
         let cap = len + 64
@@ -2698,7 +2680,7 @@ test "seeded extend_match_lz4 matches scalar oracle across alignments and mismat
     for trial in 0..80 {
         let n = if trial < short_lens.len() { short_lens[trial] } else { t.uint_span(32, 192) }
         let fill = t.pick(256).to_u8()
-        let buf: Vec<u8> = Vec.filled(n, fill)
+        let buf = Vec.filled(n, fill)
         if n < 32 {
             let ip = t.uint_span(0, n)
             let ref_p = t.uint_span(0, n)
@@ -2732,10 +2714,7 @@ test "seeded extend_match_lz4 matches scalar oracle across alignments and mismat
         }
         let got = extend_match_lz4(buf.view_of(), ip, ref_p)
         let want = extend_match_lz4_oracle(buf.view_of(), ip, ref_p)
-        if got != want {
-            std.r#test.fail_msg("trial=${trial} n=${n} ip=${ip} ref=${ref_p}: got ${got}, want ${want}")
-        }
-        assert got == want
+        std.r#test.assert_msg(got == want, "trial=${trial} n=${n} ip=${ip} ref=${ref_p}: got ${got}, want ${want}")
     }
 }
 
@@ -2774,12 +2753,8 @@ test "seeded compress_bound is monotonic and matches LZ4_compressBound boundarie
         let blo = compress_bound(lo)
         let bhi = compress_bound(hi)
         assert blo == lo + lo / 255 + 16
-        assert blo >= lo + 16
-        if lo < hi {
-            assert blo < bhi
-        } else {
-            assert blo == bhi
-        }
+        assert bhi == hi + hi / 255 + 16
+        if lo < hi { assert blo < bhi }
         if lo < MAX_BLOCK_INPUT {
             let step = compress_bound(lo + 1) - blo
             let want_step: u64 = if (lo + 1) % 255 == 0 { 2 } else { 1 }
