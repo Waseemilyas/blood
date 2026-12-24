@@ -1036,3 +1036,138 @@ test "rn_bidi_row_map preserves trailing directional marks attached to pinned cl
         assert b6.rtl[2]
     }
 }
+
+priv fn count_scrollbar_quads(sh: ui.Window, width: f32) -> u64 {
+    let count: u64 = 0
+    for q in sh.core.fb.quads {
+        let r = std.simd.f32x4.to_array(q.rect)
+        if r[2] == width && r[0] > 0.0 {
+            count += 1
+        }
+    }
+    count
+}
+
+test "overlay scrollbar hides at idle bottom and shows when scrolled or searching with deduplicated ticks" {
+    let s = PaneState.new(6, 40, .Dark)
+    for i in 0..80 {
+        if i % 2 == 0 {
+            rnt_feed(mut s, "needle line ${i}\r\n")
+        } else {
+            rnt_feed(mut s, "plain line ${i}\r\n")
+        }
+    }
+    let root_id = ui.key("term_root")
+    let bar_id = root_id.child("term_scrollbar")
+    let text = ui.OutlineText { advance: 8.4 }
+
+    let app = RntApp { pane: move s }
+    let w = ui.Scene.open<u8>(256, 400.0, 140.0)
+    defer w.close()
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, text, rnt_app_draw)
+    assert w.rect_of(bar_id) is .None
+    assert count_scrollbar_quads(sh, SCROLLBAR_WIDTH_PT) == 0
+
+    let actions = Vec.new<PaneAction>()
+    app.pane.handle_input(
+        .Scroll { delta_lines: 10, mods: vt.KeyMods.none(), col: 0, row: 0, x_pt: 0.0, y_pt: 0.0 },
+        200,
+        mut actions,
+    )
+    let w_scrolled = ui.Scene.open<u8>(256, 400.0, 140.0)
+    defer w_scrolled.close()
+    w_scrolled.prefer(.Instant)
+    let sh_scrolled = ui.Window.headless(.Dark)
+    let _ = w_scrolled.step_with(app, mut sh_scrolled, text, rnt_app_draw)
+    assert w_scrolled.rect_of(bar_id) is .Some(_)
+    assert count_scrollbar_quads(sh_scrolled, SCROLLBAR_WIDTH_PT) == 1
+
+    app.pane.handle_input(
+        .Scroll { delta_lines: -100, mods: vt.KeyMods.none(), col: 0, row: 0, x_pt: 0.0, y_pt: 0.0 },
+        300,
+        mut actions,
+    )
+    assert app.pane.snap.scroll.viewport_offset == 0
+    app.pane.set_find_query("needle")
+    let w_find = ui.Scene.open<u8>(512, 400.0, 140.0)
+    defer w_find.close()
+    w_find.prefer(.Instant)
+    let sh_find = ui.Window.headless(.Dark)
+    let _ = w_find.step_with(app, mut sh_find, text, rnt_app_draw)
+    assert w_find.rect_of(bar_id) is .Some(_)
+    let find_quads = count_scrollbar_quads(sh_find, SCROLLBAR_WIDTH_PT)
+    assert find_quads >= 3
+    assert find_quads <= 56
+
+    // Many matches on the same row collapse to one inactive tick plus one active tick and the thumb.
+    let dense = PaneState.new(6, 40, .Dark)
+    rnt_feed(mut dense, "x x x x x x x x x x\r\n")
+    for _ in 0..20 {
+        rnt_feed(mut dense, "filler\r\n")
+    }
+    dense.set_find_query("x")
+    let w_dense = ui.Scene.open<u8>(256, 400.0, 140.0)
+    defer w_dense.close()
+    w_dense.prefer(.Instant)
+    let sh_dense = ui.Window.headless(.Dark)
+    let _ = w_dense.step_with(RntApp { pane: move dense }, mut sh_dense, text, rnt_app_draw)
+    assert count_scrollbar_quads(sh_dense, SCROLLBAR_WIDTH_PT) == 3
+}
+
+test "hovered link preview redacts userinfo, strips bidi and control scalars, and flips off bottom rows" {
+    assert format_link_preview(.Url("https://alice:secret@example.com/a@b?q=1"), 80, .Unicode)
+        == "https://***@example.com/a@b?q=1"
+    assert format_link_preview(.Url("https://a@b:secret@example.com/p"), 80, .Unicode)
+        == "https://***@example.com/p"
+    assert format_link_preview(.Url("mailto:alice@example.com"), 80, .Unicode)
+        == "mailto:alice@example.com"
+    assert format_link_preview(.Url("mailto:alice@example.com?body=https://u:p@x"), 80, .Unicode)
+        == "mailto:alice@example.com?body=https://u:p@x"
+    assert format_link_preview(.Url("https://example.com/\u{202e}ok\nnext"), 80, .Unicode)
+        == "https://example.com/ok next"
+    assert format_link_preview(.File { path: "src/main.blood", line: .Some(42), col: .Some(5) }, 80, .Unicode)
+        == "src/main.blood:42:5"
+    assert format_link_preview(.File { path: "src/main.blood", line: .Some(42), col: .None }, 80, .Unicode)
+        == "src/main.blood:42"
+    assert format_link_preview(.File { path: "src/main.blood", line: .None, col: .None }, 80, .Unicode)
+        == "src/main.blood"
+    let long_url = "https://example.com/very/long/path/segment/that/exceeds/the/preview/cell/budget/file.txt"
+    let fitted = format_link_preview(.Url(long_url), 24, .Unicode)
+    assert fitted.contains("…")
+    assert ui.tokens.str_width_range_with(fitted, 0, fitted.len(), .Unicode, 0) <= 24
+
+    let pill_id = ui.key("term_root").child("term_link_preview_wrap").child("term_link_preview")
+    let text = ui.OutlineText { advance: 8.4 }
+
+    let s = PaneState.new(10, 50, .Dark)
+    rnt_feed(mut s, "hello\r\n")
+    s.hover = .Some(HoverLink { row: 1, start_col: 0, end_col: 5, target: .Url("https://opencode.ai") })
+    let app = RntApp { pane: move s }
+    let w_top = ui.Scene.open<u8>(256, 500.0, 220.0)
+    defer w_top.close()
+    w_top.prefer(.Instant)
+    let sh_top = ui.Window.headless(.Dark)
+    let _ = w_top.step_with(app, mut sh_top, text, rnt_app_draw)
+    let .Some(rect_bottom) = w_top.rect_of(pill_id) else { assert false; return }
+    assert rect_bottom.y > 100.0
+
+    app.pane.hover = .Some(HoverLink { row: 9, start_col: 0, end_col: 5, target: .Url("https://opencode.ai") })
+    let w_bot = ui.Scene.open<u8>(256, 500.0, 220.0)
+    defer w_bot.close()
+    w_bot.prefer(.Instant)
+    let sh_bot = ui.Window.headless(.Dark)
+    let _ = w_bot.step_with(app, mut sh_bot, text, rnt_app_draw)
+    let .Some(rect_top) = w_bot.rect_of(pill_id) else { assert false; return }
+    assert rect_top.y < 30.0
+
+    let actions = Vec.new<PaneAction>()
+    app.pane.handle_input(.Paste("a\nb\nc"), 10, mut actions)
+    let w_paste = ui.Scene.open<u8>(256, 500.0, 220.0)
+    defer w_paste.close()
+    w_paste.prefer(.Instant)
+    let sh_paste = ui.Window.headless(.Dark)
+    let _ = w_paste.step_with(app, mut sh_paste, text, rnt_app_draw)
+    assert w_paste.rect_of(pill_id) is .None
+}
