@@ -100,7 +100,7 @@ pub fn cc_identity_target(cc: CcIdentity) -> blood.drive_core.Target {
 /// `cc` as the identity a C compile for `target` runs under: unchanged when `cc` already compiles
 /// for `target`, else renamed to `target`'s triple with every host-bound flag dropped (CPU
 /// `-march=`/`-mcpu=`, `-Xclang -target-feature -Xclang <feat>`, `-m<feature>` and TLS dialect,
-/// Windows CRT and incremental-linker flags, `-isysroot`/`--sysroot` and their operands, ELF
+/// `WINDOWS_NATIVE_FORWARD_FLAGS`, `-isysroot`/`--sysroot` and their operands, ELF
 /// `-fPIC`, and target/arch selectors `--target=`, `--target <triple>`, `-target <triple>`,
 /// `-arch <arch>`,
 /// `-target-arch-variant`, `-darwin-target-variant*`, and `-Xarch_*`).
@@ -156,13 +156,13 @@ priv fn cc_identity_for_target(cc: CcIdentity, target: blood.drive_core.Target) 
 /// Whether `f` in `CcIdentity.flags` only holds for the identity's own target (see
 /// [[cc_identity_for_target]]).
 priv fn cc_flag_is_target_bound(f: str) -> bool {
+    for wf in WINDOWS_NATIVE_FORWARD_FLAGS { if f == wf { return true } }
     native_is_cpu_flag(f) || native_is_wasm_feature_flag(f)
         || f.starts_with("-isysroot") || f == "--sysroot" || f.starts_with("--sysroot=")
         || f == "-target" || f == "--target" || f.starts_with("--target=")
         || f == "-arch" || f == "-target-arch-variant"
         || f == "-darwin-target-variant" || f == "-darwin-target-variant-triple"
         || f.starts_with("-Xarch_")
-        || f == "-fms-runtime-lib=dll" || f == "-mno-incremental-linker-compatible"
         || f == "-fPIC"
 }
 

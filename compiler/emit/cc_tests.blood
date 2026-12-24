@@ -694,14 +694,14 @@ test "cc_identity_flags pins Darwin and passes --target= for ELF cross-targets a
     assert linux_arm64.contains("-fPIC") && linux_arm64.contains("-faddrsig")
     let empty_target = cc_identity_flags(blood.drive_core.EmitPurpose.Test, "  ", "", blood.drive_core.LtoMode.Thin)
     let (host_extra, host_addrsig): (u64, bool) = match cc_target_resolved("") {
-        Option.Some { value: pt } => if pt.is_windows() {
+        .Some(pt) => if pt.is_windows() {
             (WINDOWS_NATIVE_FORWARD_FLAGS.len(), true)
         } else if pt.is_elf() {
             (1, true)
         } else {
             (0, !(blood.drive_core.link_apple_os(pt) is .Some(_)))
         }
-        Option.None => (0u64, true)
+        .None => (0, true)
     }
     let base_len: u64 = if host_addrsig { 8u64 } else { 7u64 }
     assert empty_target.len() == base_len + host_extra && empty_target[0] == "-O0" && empty_target[1] == "-gline-tables-only" && empty_target.contains("-faddrsig") == host_addrsig && empty_target.contains("-Werror=frame-larger-than")
@@ -1958,7 +1958,7 @@ test "Windows MSVC targets pass compilation-dir and COFF timestamp flags for .ll
     assert plan.c_flags.contains("-fdebug-compilation-dir=.")
     assert plan.c_flags.contains(no_inc)
     let ir_flags = emit_ir_native_cflags("x86_64-pc-windows-msvc", win_cc, [], [])?
-    assert ir_flags.contains(no_inc)
+    for wf in WINDOWS_NATIVE_FORWARD_FLAGS { assert cc_test_count_flag(ir_flags, wf) == 1 }
 }
 
 test "Windows COFF flag keys compiler identity, keeps backing eligible, and zeros TimeDateStamp" {
@@ -5027,7 +5027,6 @@ test "cc_identity_for_target keeps two-token flags paired and adds Windows CRT f
         assert cc_test_count_flag(win_arm_to_x64.flags, wf) == 1u64
     }
 
-    // Cross-targeting non-Windows targets from Windows drops CRT and COFF timestamp flags.
     let no_inc = "-mno-incremental-linker-compatible"
     let win_to_lin = cc_identity_for_target(win_arm, blood.drive_core.LINUX_X64)
     assert !win_to_lin.flags.contains("-fms-runtime-lib=dll")
