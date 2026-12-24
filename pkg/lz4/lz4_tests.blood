@@ -38,6 +38,8 @@ priv const ACCEL_SAMPLES: [u32; 6] = [0, 1, 2, 4, 16, 64]
 priv const SEED_PHRASES: [[u8]; 4] = [b"alpha-beta-gamma ", b"lz4-frame-v164!", b"0123456789abcdef", b"repeat_phrase_"]
 priv const SHORT_DICTS: [[u8]; 6] = [b"", b"a", b"ab", b"abc", b"abcd", b"hello world!"]
 priv const HEX_PREVIEW_LEN: u64 = 16
+priv const LITERAL_HEAVY_STAMP: [u8] = b"STAMP_123456"
+priv const LITERAL_HEAVY_MIN_LEN: u64 = LITERAL_HEAVY_STAMP.len() * 3
 
 @derive(Copy)
 priv enum BlockEncoding {
@@ -620,11 +622,11 @@ priv fn seed_payload(mut t: std.Tape, shape: PayloadShape, len: u64) -> Vec<u8> 
         },
         .LiteralHeavy => {
             let out = new_prng(len, seed_nonzero_u64(mut t))
-            let stamp: [u8] = b"STAMP_123456"
-            if len >= stamp.len() * 3 {
-                let _ = std.slice.copy_bytes(mut out.slice_mut(0, stamp.len()), stamp)
+            if len >= LITERAL_HEAVY_MIN_LEN {
+                let slen = LITERAL_HEAVY_STAMP.len()
+                let _ = std.slice.copy_bytes(mut out.slice_mut(0, slen), LITERAL_HEAVY_STAMP)
                 let mid = len / 2
-                let _ = std.slice.copy_bytes(mut out.slice_mut(mid, mid + stamp.len()), stamp)
+                let _ = std.slice.copy_bytes(mut out.slice_mut(mid, mid + slen), LITERAL_HEAVY_STAMP)
             }
             out
         },
@@ -2268,8 +2270,8 @@ test "seeded Xxh32 streaming matches one-shot xxh32 and scalar spec across chunk
 
 test "seeded block compression matches independent decoder and respects bounds" (seed: u64) {
     let t = std.tape.fresh(seed)
-    // Put six lengths >= 64 first so every scheduled ALL_SHAPES (including LiteralHeavy's 36-byte
-    // stamp threshold) and ACCEL_SAMPLES entry (up to 64) reaches the match finder; short edges follow.
+    // Put six lengths >= 64 first so every scheduled ALL_SHAPES (above LITERAL_HEAVY_MIN_LEN)
+    // and ACCEL_SAMPLES entry (up to 64) reaches the match finder; short edges follow.
     let edge_lens: [u64; 17] = [
         64, 128, 256, EMIT_SLACK - 1, EMIT_SLACK, EMIT_SLACK + 1,
         0, 1, 2, 4, 11, 12, 15, 16, 31, 32, 33,
@@ -2561,7 +2563,13 @@ test "seeded block truncations and single-bit flips match reference decoder" (se
     let max_out: u64 = 1_024
     for trial in 0..16 {
         let shape = ALL_SHAPES[pick_opening_or_random(mut t, trial, ALL_SHAPES.len())]
-        let len = if trial < ALL_SHAPES.len() { t.uint_span(36, 200) } else if trial == ALL_SHAPES.len() { 0 } else { t.uint_span(1, 200) }
+        let len = if trial < ALL_SHAPES.len() {
+            t.uint_span(LITERAL_HEAVY_MIN_LEN, 200)
+        } else if trial == ALL_SHAPES.len() {
+            0
+        } else {
+            t.uint_span(1, 200)
+        }
         let src = seed_payload(mut t, shape, len)
         let enc = compress_block(src.view_of())?
         for cut in 0..enc.len() {
@@ -2585,7 +2593,13 @@ test "seeded single-frame truncations and bit flips fail with expected error par
     let cs_modes: [bool; 2] = [true, false]
     for trial in 0..16 {
         let shape = ALL_SHAPES[pick_opening_or_random(mut t, trial, ALL_SHAPES.len())]
-        let len = if trial < ALL_SHAPES.len() { t.uint_span(36, 160) } else if trial == ALL_SHAPES.len() { 0 } else { t.uint_span(1, 160) }
+        let len = if trial < ALL_SHAPES.len() {
+            t.uint_span(LITERAL_HEAVY_MIN_LEN, 160)
+        } else if trial == ALL_SHAPES.len() {
+            0
+        } else {
+            t.uint_span(1, 160)
+        }
         let has_cs = cs_modes[pick_opening_or_random(mut t, trial, cs_modes.len())]
         let bs = ALL_BLOCK_SIZES[pick_opening_or_random(mut t, trial, ALL_BLOCK_SIZES.len())]
         let opts = FrameOptions { block_size: bs, content_size: has_cs, block_checksum: true }
