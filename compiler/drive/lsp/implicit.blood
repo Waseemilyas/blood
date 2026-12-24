@@ -1317,7 +1317,8 @@ priv fn lsp_enrich_candidate(
             lsp_cfg_collect_implicit_exprs(mut cs, mut ctx, sc, cand.expr_wants, mut hits, 0)
         }
         lsp_apply_implicit_expr_targets(
-            be.defs.view_of(), mut be.expr_targets, cand.def_idx, def_id_to_idx, cand.expr_wants, hits,
+            be.defs.view_of(), mut be.expr_targets, cand.def_idx, def_id_to_idx,
+            cand.expr_wants, hits,
         )
     }
     if cand.pat_eids.len() > 0 {

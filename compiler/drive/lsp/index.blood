@@ -610,8 +610,9 @@ priv fn lsp_hydrate_std_dots_with(
     true
 }
 
-/// Rebuilds `be.defs`, `be.defs_by_path`, `be.expr_targets`, `be.snapshots`, and `be.uri_by_rel` atomically from a
-/// freshly prepared `K2Read`. Leaves `be.*` untouched if any `k2_need` or catalog read fails.
+/// Rebuilds `be.defs`, `be.defs_by_path`, `be.expr_targets`, `be.snapshots`, and `be.uri_by_rel`
+/// atomically from a freshly prepared `K2Read`. Leaves `be.*` untouched if any `k2_need` or
+/// catalog read fails.
 priv fn lsp_index_from_read(
     mut be: LspBackend,
     mut owner: blood.store_v2.Session,

@@ -15,8 +15,9 @@
 ///   `scratch_work_dir` (deleted by `lsp_backend_close`) with `request.cache_dir = ""` so the
 ///   workspace and `--db` are never modified or locked exclusively.
 /// - **Last-good index preservation:** parse/lex/import faults emit hydrated `Diagnostic`s
-///   immediately while retaining `snapshots`, `defs`, `defs_by_path`, and `expr_targets` so `hover`, `definition`,
-///   and `documentSymbol` stay responsive on surrounding lines via `DocSnapshot.lookup_mapped`.
+///   immediately while retaining `snapshots`, `defs`, `defs_by_path`, and `expr_targets` so
+///   `hover`, `definition`, and `documentSymbol` stay responsive on surrounding lines via
+///   `DocSnapshot.lookup_mapped`.
 ///   Transient/infrastructure failures fail closed by returning `LspReply.None` (never publishing
 ///   an empty diagnostic batch, and leaving the last-good index untouched on any pre-index failure)
 ///   and log a short note to stderr.
